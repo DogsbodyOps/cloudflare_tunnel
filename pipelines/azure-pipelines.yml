@@ -1,0 +1,141 @@
+# Plan -> publish plan artifact -> manual approval -> apply the exact saved plan.
+#
+# One-time setup in Azure DevOps:
+#   1. Pipelines > Library > variable group "cloudflare-tunnel-secrets" containing (secret):
+#        AWS_ACCESS_KEY_ID      Backblaze B2 keyID
+#        AWS_SECRET_ACCESS_KEY  Backblaze B2 applicationKey
+#        CLOUDFLARE_API_TOKEN   Cloudflare API token (Tunnel + DNS edit)
+#   2. Pipelines > Environments > create "home-pi-tunnel-prod" and add an
+#      "Approvals" check (the required approvers). The Apply stage pauses there.
+#   3. If the module repo (DogsbodyOps/tf-templates) is private, add git auth
+#      (e.g. a PAT variable and a `git config url.<...>.insteadOf` step before init).
+
+trigger:
+  branches:
+    include: [main]
+  paths:
+    include: [tofu/*, pipelines/*]
+
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: cloudflare-tunnel-secrets
+  - name: tofuVersion
+    value: "1.10.6"
+  - name: workingDir
+    value: $(System.DefaultWorkingDirectory)/tofu
+  - name: varFile
+    value: envs/home-pi-tunnel.tfvars
+  - name: planArtifact
+    value: tofu-plan
+
+stages:
+  - stage: Plan
+    displayName: Plan
+    jobs:
+      - job: plan
+        displayName: tofu plan
+        steps:
+          - checkout: self
+
+          - script: |
+              set -euo pipefail
+              curl -fsSL https://get.opentofu.org/install-opentofu.sh -o install-opentofu.sh
+              chmod +x install-opentofu.sh
+              ./install-opentofu.sh --install-method deb --opentofu-version "$(tofuVersion)"
+              rm install-opentofu.sh
+              tofu version
+            displayName: Install OpenTofu
+
+          - script: tofu init -input=false
+            displayName: tofu init
+            workingDirectory: $(workingDir)
+            env:
+              AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+              AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+
+          - script: tofu validate
+            displayName: tofu validate
+            workingDirectory: $(workingDir)
+
+          # -detailed-exitcode: 0 = no changes, 1 = error, 2 = changes present
+          - script: |
+              set +e
+              tofu plan -input=false -var-file="$(varFile)" -out=tfplan -detailed-exitcode
+              code=$?
+              set -e
+              if [ "$code" -eq 1 ]; then exit 1; fi
+              if [ "$code" -eq 2 ]; then
+                echo "##vso[task.setvariable variable=hasChanges;isOutput=true]true"
+              else
+                echo "##vso[task.setvariable variable=hasChanges;isOutput=true]false"
+              fi
+              tofu show -no-color tfplan > plan.txt
+            name: planStep
+            displayName: tofu plan
+            workingDirectory: $(workingDir)
+            env:
+              AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+              AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+              CLOUDFLARE_API_TOKEN: $(CLOUDFLARE_API_TOKEN)
+
+          # The artifact carries the config + lock file + binary plan together, so
+          # apply runs against exactly what was planned. .terraform/ is excluded
+          # (re-created by init in the Apply stage).
+          - task: CopyFiles@2
+            displayName: Stage plan artifact
+            inputs:
+              SourceFolder: $(workingDir)
+              Contents: |
+                **
+                !.terraform/**
+              TargetFolder: $(Build.ArtifactStagingDirectory)/tofu
+
+          - task: PublishPipelineArtifact@1
+            displayName: Publish plan artifact
+            inputs:
+              targetPath: $(Build.ArtifactStagingDirectory)/tofu
+              artifact: $(planArtifact)
+
+  - stage: Apply
+    displayName: Apply
+    dependsOn: Plan
+    condition: and(succeeded(), eq(dependencies.Plan.outputs['plan.planStep.hasChanges'], 'true'))
+    jobs:
+      # Deployment job bound to an environment: approvals/checks configured on
+      # "home-pi-tunnel-prod" block this job until someone confirms.
+      - deployment: apply
+        displayName: tofu apply (saved plan)
+        environment: home-pi-tunnel-prod
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: current
+                  artifact: $(planArtifact)
+
+                - script: |
+                    set -euo pipefail
+                    curl -fsSL https://get.opentofu.org/install-opentofu.sh -o install-opentofu.sh
+                    chmod +x install-opentofu.sh
+                    ./install-opentofu.sh --install-method deb --opentofu-version "$(tofuVersion)"
+                    rm install-opentofu.sh
+                  displayName: Install OpenTofu
+
+                - script: tofu init -input=false
+                  displayName: tofu init
+                  workingDirectory: $(Pipeline.Workspace)/$(planArtifact)
+                  env:
+                    AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+                    AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+
+                - script: tofu apply -input=false tfplan
+                  displayName: tofu apply
+                  workingDirectory: $(Pipeline.Workspace)/$(planArtifact)
+                  env:
+                    AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+                    AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+                    CLOUDFLARE_API_TOKEN: $(CLOUDFLARE_API_TOKEN)
