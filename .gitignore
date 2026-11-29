@@ -1,0 +1,36 @@
+# OpenTofu / Terraform
+**/.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfplan
+tfplan
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Secrets / variable files (may contain tokens)
+*.tfvars
+*.tfvars.json
+*.auto.tfvars
+# ...except the committed, non-secret per-environment values
+!tofu/envs/*.tfvars
+.env
+.env.*
+*.pem
+*.key
+
+# Keep the dependency lock file committed (.terraform.lock.hcl)
+
+# Editors / OS
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
